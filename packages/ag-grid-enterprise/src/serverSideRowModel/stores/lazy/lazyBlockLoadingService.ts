@@ -30,6 +30,9 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
     // a map of caches to loading nodes
     private readonly cacheLoadingNodesMap: Map<LazyCache, Set<number>> = new Map();
 
+    // a map of caches to per-block AbortControllers, keyed by block start index
+    private readonly cacheBlockControllerMap: Map<LazyCache, Map<number, AbortController>> = new Map();
+
     // if a check is queued to happen this cycle
     private isCheckQueued = false;
 
@@ -43,10 +46,21 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
 
     public subscribe(cache: LazyCache) {
         this.cacheLoadingNodesMap.set(cache, new Set());
+        this.cacheBlockControllerMap.set(cache, new Map());
     }
 
     public unsubscribe(cache: LazyCache) {
+        // Abort all live block signals when the whole cache is destroyed
+        this.cacheBlockControllerMap.get(cache)?.forEach((controller) => controller.abort());
         this.cacheLoadingNodesMap.delete(cache);
+        this.cacheBlockControllerMap.delete(cache);
+    }
+
+    public abortBlock(cache: LazyCache, blockStart: number) {
+        const blockControllers = this.cacheBlockControllerMap.get(cache);
+        if (!blockControllers) return;
+        blockControllers.get(blockStart)?.abort();
+        blockControllers.delete(blockStart);
     }
 
     /**
@@ -137,6 +151,12 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
             sortModel: ssrmParams.sortModel,
         };
 
+        const blockControllers = this.cacheBlockControllerMap.get(cache)!;
+        // If getRows is called again for the same block (e.g. soft refresh), abort the previous signal
+        blockControllers.get(startRow)?.abort();
+        const controller = new AbortController();
+        blockControllers.set(startRow, controller);
+
         const loadingNodes = this.cacheLoadingNodesMap.get(cache)!;
         const removeNodesFromLoadingMap = () => {
             for (let i = 0; i < endRow - startRow; i++) {
@@ -164,6 +184,7 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
 
         const params: IServerSideGetRowsParams = _addGridCommonParams(this.gos, {
             request,
+            signal: controller.signal,
             success,
             fail,
             parentNode: (cache as any).store.getParentNode(),

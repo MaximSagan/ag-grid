@@ -784,6 +784,7 @@ export class LazyCache extends BeanStub {
                 }
                 this.destroyRowAtIndex(x);
             }
+            this.lazyBlockLoadingSvc.abortBlock(this, blockStart);
         }
     }
 

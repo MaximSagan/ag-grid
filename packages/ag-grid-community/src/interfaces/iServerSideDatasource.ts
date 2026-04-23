@@ -47,6 +47,14 @@ export interface IServerSideGetRowsParams<TData = any, TContext = any> extends A
     parentNode: IRowNode<TData>;
 
     /**
+     * Aborted by the grid when the block corresponding to this request is removed from the cache.
+     * This covers all removal scenarios: viewport eviction (maxBlocksInCache), cache refresh,
+     * sort, group collapse, and grid destroy. Use this to cancel any server-side subscriptions
+     * established in response to this request.
+     */
+    signal: AbortSignal;
+
+    /**
      * Success callback, pass the rows back to the grid that were requested.
      */
     success(params: LoadSuccessParams<TData>): void;
