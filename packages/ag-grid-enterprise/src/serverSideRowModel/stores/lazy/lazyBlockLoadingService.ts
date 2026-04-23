@@ -30,8 +30,23 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
     // a map of caches to loading nodes
     private readonly cacheLoadingNodesMap: Map<LazyCache, Set<number>> = new Map();
 
-    // a map of caches to per-block AbortControllers, keyed by block start index
+    // opaque integer assigned to each executeLoad call, incremented each time
+    private nextBlockId = 0;
+
+    // per-cache map of blockId → AbortController; blockId is stable even if row indexes shift
     private readonly cacheBlockControllerMap: Map<LazyCache, Map<number, AbortController>> = new Map();
+
+    // secondary index: blockStart → blockId, used only to abort the previous controller when
+    // getRows is re-issued for the same block (soft refresh). May become stale after transactions
+    // shift row indexes, but that is harmless — the lookup either finds the right controller or
+    // finds nothing.
+    private readonly cacheBlockStartIdMap: Map<LazyCache, Map<number, number>> = new Map();
+
+    // associates each loaded RowNode with the blockId of the getRows call that populated it.
+    // Uses WeakMap so entries are garbage-collected with the node, and — crucially — node object
+    // identity is stable across index shifts caused by transactions, making this a reliable key
+    // even after insertRowNodes/removeRowNodes reorder the nodeMap.
+    private readonly nodeBlockIdMap: WeakMap<RowNode, number> = new WeakMap();
 
     // if a check is queued to happen this cycle
     private isCheckQueued = false;
@@ -47,6 +62,7 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
     public subscribe(cache: LazyCache) {
         this.cacheLoadingNodesMap.set(cache, new Set());
         this.cacheBlockControllerMap.set(cache, new Map());
+        this.cacheBlockStartIdMap.set(cache, new Map());
     }
 
     public unsubscribe(cache: LazyCache) {
@@ -54,13 +70,26 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
         this.cacheBlockControllerMap.get(cache)?.forEach((controller) => controller.abort());
         this.cacheLoadingNodesMap.delete(cache);
         this.cacheBlockControllerMap.delete(cache);
+        this.cacheBlockStartIdMap.delete(cache);
     }
 
-    public abortBlock(cache: LazyCache, blockStart: number) {
+    /**
+     * Aborts the signals for any blocks represented by the given nodes.
+     * Uses the nodeBlockIdMap WeakMap so lookups are correct even when transactions
+     * have shifted nodes to different block-start indexes since they were loaded.
+     */
+    public abortBlocksForNodes(cache: LazyCache, nodes: RowNode[]): void {
         const blockControllers = this.cacheBlockControllerMap.get(cache);
         if (!blockControllers) return;
-        blockControllers.get(blockStart)?.abort();
-        blockControllers.delete(blockStart);
+        const abortedIds = new Set<number>();
+        for (const node of nodes) {
+            const blockId = this.nodeBlockIdMap.get(node);
+            if (blockId != null && !abortedIds.has(blockId)) {
+                blockControllers.get(blockId)?.abort();
+                blockControllers.delete(blockId);
+                abortedIds.add(blockId);
+            }
+        }
     }
 
     /**
@@ -151,11 +180,23 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
             sortModel: ssrmParams.sortModel,
         };
 
+        const blockStartIdMap = this.cacheBlockStartIdMap.get(cache)!;
         const blockControllers = this.cacheBlockControllerMap.get(cache)!;
-        // If getRows is called again for the same block (e.g. soft refresh), abort the previous signal
-        blockControllers.get(startRow)?.abort();
+
+        // If getRows is called again for the same block (e.g. soft refresh), abort the previous
+        // signal. We use cacheBlockStartIdMap as a secondary index for this lookup — it may be
+        // stale if transactions have shifted row indexes, but in the soft-refresh case the
+        // startRow is re-derived from current node positions, so it remains correct.
+        const oldBlockId = blockStartIdMap.get(startRow);
+        if (oldBlockId != null) {
+            blockControllers.get(oldBlockId)?.abort();
+            blockControllers.delete(oldBlockId);
+        }
+
+        const blockId = this.nextBlockId++;
+        blockStartIdMap.set(startRow, blockId);
         const controller = new AbortController();
-        blockControllers.set(startRow, controller);
+        blockControllers.set(blockId, controller);
 
         const loadingNodes = this.cacheLoadingNodesMap.get(cache)!;
         const removeNodesFromLoadingMap = () => {
@@ -173,6 +214,15 @@ export class LazyBlockLoadingService extends BeanStub implements NamedBean {
         const success = (params: LoadSuccessParams) => {
             this.onLoadComplete();
             cache.onLoadSuccess(startRow, endRow - startRow, params);
+            // Tag each loaded node with this blockId so that purgeExcessRows can resolve the
+            // right AbortController via the WeakMap even if transactions later shift row indexes.
+            const nodes = cache.getNodes();
+            for (let i = startRow; i < endRow; i++) {
+                const lazyNode = nodes.getBy('index', i);
+                if (lazyNode) {
+                    this.nodeBlockIdMap.set(lazyNode.node, blockId);
+                }
+            }
             removeNodesFromLoadingMap();
         };
 

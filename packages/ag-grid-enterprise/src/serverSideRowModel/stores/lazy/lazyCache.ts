@@ -777,14 +777,18 @@ export class LazyCache extends BeanStub {
         // remove excess blocks, starting from furthest from viewport
         for (let i = 0; i < Math.min(blocksToRemove, blockDistanceArray.length); i++) {
             const blockStart = Number(blockDistanceArray[i][0]);
+            const evictedNodes: RowNode[] = [];
             for (let x = blockStart; x < blockStart + blockSize; x++) {
                 const lazyNode = this.nodeMap.getBy('index', x);
                 if (!lazyNode || this.isNodeCached(lazyNode.node)) {
                     continue;
                 }
+                // collect before destroying so WeakMap entries are still accessible
+                evictedNodes.push(lazyNode.node);
                 this.destroyRowAtIndex(x);
             }
-            this.lazyBlockLoadingSvc.abortBlock(this, blockStart);
+            // resolve controllers via node identity (stable even if indexes shifted due to transactions)
+            this.lazyBlockLoadingSvc.abortBlocksForNodes(this, evictedNodes);
         }
     }
 
